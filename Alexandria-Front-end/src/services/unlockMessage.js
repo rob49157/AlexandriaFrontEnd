@@ -8,16 +8,19 @@
 // and nothing else. The unlock message is parsed, strictly and line by line, in
 // three places:
 //   1. the decryption Lit Action (litAction.js) — the check that counts
-//   2. the backend relay (AlexNode services/unlockAuth.service.js) — so a doomed
+//   2. the backend (AlexNode services/unlockAuth.service.js) — so a doomed
 //      request never spends a Lit credit
 //   3. tests/decryptionAction.test.js — builds every request with this function
 // Change the format and all three must change with it, or unlocks fail closed.
 //
-// What each line binds (KEY-BINDING.md, R2/R3):
+// What each line binds (KEY-BINDING.md, R2/R3/R10):
 //   address          who is asking — recovered from the signature inside the TEE
 //   sealed-key hash  which book — a signature for book A cannot open book B
-//   session-key hash which browser — the key is released wrapped to that key only,
-//                    so a captured signature is worthless to anyone else
+//   session-key hash which key the book key is released to. Since 2026-11-29 the
+//                    Reader names the SERVER's key (decrypt-params sessionKeyHash):
+//                    the server decrypts and watermarks, and no browser gets the key
+//   Nonce            the server opens a book once per message, so a captured
+//                    request cannot download the reader's copy again
 //   Issued/Expires   when — the Action refuses windows over 10 minutes
 
 export const UNLOCK_STATEMENT = 'Unlock one Alexandria book for reading.';
@@ -87,7 +90,11 @@ export function toIsoSeconds(unixSeconds) {
   return new Date(unixSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** 16 random letters/digits. Not checked against a store — expiry is the replay guard. */
+/**
+ * 16 random letters/digits, new for every message. The backend refuses a message
+ * it has already seen (AlexNode services/unlockReplay.service.js), so each one
+ * opens a book once. The Lit Action does not check it: expiry is its guard.
+ */
 export function randomNonce() {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
