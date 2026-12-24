@@ -24,12 +24,18 @@
 //   53–55. The uploader door needs the uploader's own stake.
 //   56–67. Librarian review of a challenged book: open for 14 days from the
 //          challenge while it is unresolved, and every way it must be refused.
+//   68–71. The pinned session key (KEY-BINDING.md R10): the Action wraps only to
+//          the server's key. Tests 1–67 run the same source with THIS file's
+//          session key pinned instead (buildDecryptActionCode), because a test
+//          cannot hold the server's private key; 68–70 run the shipped source.
 
 import crypto from 'node:crypto';
 import { Wallet, verifyMessage, sha256, toUtf8Bytes, encodeBase64, decodeBase64 } from 'ethers';
 
 import {
   LIT_DECRYPT_ACTION_CODE,
+  buildDecryptActionCode,
+  SERVER_SESSION_KEY_HASHES,
   RENT_CONTRACT_ADDRESS,
   LIBRARY_CONTRACT_ADDRESS,
   STAKE_CONTRACT_ADDRESS,
@@ -255,7 +261,7 @@ const audit = { responses: [], decryptPkpIds: [], providers: [] };
  * Run the real Action source against simulated chains.
  * @returns {Promise<{ result: object, decryptCalls: number }>}
  */
-async function runAction(params, chains = defaultChains()) {
+async function runAction(params, chains = defaultChains(), code = TEST_ACTION_CODE) {
   const responses = [];
   let decryptCalls = 0;
 
@@ -302,7 +308,7 @@ async function runAction(params, chains = defaultChains()) {
     },
   };
 
-  const main = new Function('Lit', 'ethers', 'crypto', `${LIT_DECRYPT_ACTION_CODE}\nreturn main;`)(
+  const main = new Function('Lit', 'ethers', 'crypto', `${code}\nreturn main;`)(
     Lit,
     ethers,
     crypto.webcrypto
@@ -338,6 +344,11 @@ const SESSION = await newSessionKeyPair();
 const OTHER_SESSION = await newSessionKeyPair();
 
 const spkiOf = async (pair) => new Uint8Array(await subtle.exportKey('spki', pair.publicKey));
+
+// The shipped source, with this file's SESSION pinned in place of the server's
+// key: the one difference from LIT_DECRYPT_ACTION_CODE (checked in 68).
+const SESSION_HASH = await sha256Hex(await spkiOf(SESSION));
+const TEST_ACTION_CODE = buildDecryptActionCode([SESSION_HASH]);
 
 /**
  * A signed unlock request.
@@ -816,6 +827,40 @@ async function run() {
     );
 
     assert((await unwrap(grants[0], OTHER_SESSION)) === null, '52. a wrapped key cannot be opened with another session key');
+  }
+
+  section('The pinned session key — only the server can receive a book key');
+  {
+    assert(
+      SERVER_SESSION_KEY_HASHES.length > 0 &&
+        SERVER_SESSION_KEY_HASHES.every((h) => /^[0-9a-f]{64}$/.test(h)) &&
+        LIT_DECRYPT_ACTION_CODE === buildDecryptActionCode(SERVER_SESSION_KEY_HASHES) &&
+        LIT_DECRYPT_ACTION_CODE.includes(`const ALLOWED_SESSION_KEYS = ${JSON.stringify(SERVER_SESSION_KEY_HASHES)};`) &&
+        TEST_ACTION_CODE === LIT_DECRYPT_ACTION_CODE.replace(JSON.stringify(SERVER_SESSION_KEY_HASHES), JSON.stringify([SESSION_HASH])),
+      "68. the shipped Action pins the server's key hash, and differs from the tested source in that list only"
+    );
+
+    // Check C3: a renter's own client names a key it can read. With the shipped
+    // source, a perfectly valid request from an active renter is refused, and
+    // nothing is unsealed.
+    const shipped = await runAction(await request({ wallet: ALICE_RENTER, ciphertext: envelopeRare }), defaultChains(), LIT_DECRYPT_ACTION_CODE);
+    assert(
+      shipped.result.error === 'session_key_not_allowed' && shipped.decryptCalls === 0 && !shipped.result.wrappedKey,
+      "69. the shipped Action refuses an active renter's own session key, before unsealing anything"
+    );
+
+    // The same with a key whose hash matches the one sent: only the pin refuses it.
+    const unpinned = await call({ wallet: ALICE_RENTER, ciphertext: envelopeRare, session: OTHER_SESSION });
+    assert(
+      unpinned.result.error === 'session_key_not_allowed' && unpinned.decryptCalls === 0,
+      '70. a correctly signed request naming any key not on the pinned list is refused'
+    );
+
+    const allowed = await call({ wallet: ALICE_RENTER, ciphertext: envelopeRare });
+    assert(
+      (await unwrap(allowed.result)) === KEY_RARE,
+      '71. the pinned key still receives the book key: the pin refuses everyone else, not the server'
+    );
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

@@ -3,11 +3,9 @@ import { useParams, useNavigate } from 'react-router-dom'
 import * as pdfjsLib from 'pdfjs-dist'
 import { useWallet } from '../context/WalletContext'
 import WalletSelectModal from '../components/WalletSelectModal'
-import { getUpload, getDecryptParams, getEncryptedBook } from '../services/api'
-import { unlockBookKey } from '../services/lit'
-import { decryptPdfInBrowser, zeroMemory } from '../services/decryption'
-import { keyExpiry, loadBookKey, saveBookKey, forgetBookKey, forgetExpiredBookKeys } from '../services/keyStore'
-import { addWatermarks } from '../utils/watermark'
+import { getUpload, getDecryptParams } from '../services/api'
+import { openSignedBook } from '../services/lit'
+import { deadlineFor, remainingMs } from '../utils/readerDeadline'
 import { MOCK_BOOKS } from '../data/mockBooks'
 import '../styles/Reader.css'
 
@@ -17,13 +15,14 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 ).toString()
 
 // ── Load steps ────────────────────────────────────────────────────
+// The book is decrypted and watermarked on the server (AlexNode
+// POST /api/rental/open, KEY-BINDING.md R10): this browser never receives the
+// book's key, only its own watermarked copy.
 const STEPS = [
-  { key: 'fetching',     label: 'Downloading encrypted PDF from Arweave nodes' },
-  { key: 'params',       label: 'Retrieving decryption envelope from backend' },
-  { key: 'signing',      label: "Sign in your wallet to prove it's yours"      },
-  { key: 'lit',          label: 'Verifying on-chain access & unsealing via Lit' },
-  { key: 'decrypting',   label: 'Decrypting PDF in browser memory (WebCrypto)' },
-  { key: 'watermarking', label: 'Applying reader watermark'                    },
+  { key: 'params',      label: 'Checking your access'                                   },
+  { key: 'signing',     label: "Sign in your wallet to prove it's yours"                },
+  { key: 'opening',     label: 'Verifying on-chain access via Lit; watermarking your copy' },
+  { key: 'downloading', label: 'Downloading your watermarked copy'                      },
 ]
 
 // Where "← Back" goes, by the door the Lit Action opened for this reader.
@@ -33,13 +32,28 @@ const BACK_PATHS = {
   librarian_review: '/dashboard/librarian',
 }
 
+// Book keys an earlier version of this app kept in IndexedDB (keyStore.js,
+// removed 2026-11-29). The browser holds none now; delete what is left, once
+// per page load. Deleting a database that does not exist is harmless.
+let legacyKeysForgotten = false
+function forgetLegacyBookKeys() {
+  if (legacyKeysForgotten) return
+  legacyKeysForgotten = true
+  try {
+    indexedDB.deleteDatabase('alexandria-keys')
+  } catch {
+    // Storage blocked (private window): then nothing was kept either.
+  }
+}
+
 // ── Countdown ─────────────────────────────────────────────────────
-function Countdown({ expiryMs }) {
-  const [rem, setRem] = useState(() => Math.max(0, expiryMs - Date.now()))
+// When the copy closes, and the two clocks that decide it: utils/readerDeadline.js.
+function Countdown({ deadline }) {
+  const [rem, setRem] = useState(() => remainingMs(deadline))
   useEffect(() => {
-    const id = setInterval(() => setRem(Math.max(0, expiryMs - Date.now())), 1000)
+    const id = setInterval(() => setRem(remainingMs(deadline)), 1000)
     return () => clearInterval(id)
-  }, [expiryMs])
+  }, [deadline])
   if (rem === 0) return <span style={{ color: '#e06060' }}>Expired</span>
   const d = Math.floor(rem / 86_400_000)
   const h = Math.floor((rem % 86_400_000) / 3_600_000)
@@ -56,19 +70,20 @@ export default function Reader() {
   const [showWalletSelect, setShowWalletSelect] = useState(false)
 
   const [bookTitle,    setBookTitle]    = useState('')
-  // When the rental ends (ms), as Rent.sol stores it, from decrypt-params. Null
-  // until that answers, and for every door but a rental: an uploader's access
-  // never ends, and a review copy's limit is enforced by the Lit Action. Not a
-  // dependency of the pipeline below, which sets it: that would re-run the whole
-  // unlock (and its signature prompt) the moment it arrived.
-  const [rentalExpiry, setRentalExpiry] = useState(null)
+  // When this copy must close ({ wallMs, perfMs }, see deadlineFor), or null for
+  // an uploader's copy. Not a dependency of the pipeline below, which sets it:
+  // that would re-run the whole open (and its signature prompt) the moment it
+  // arrived.
+  const [deadline,     setDeadline]     = useState(null)
 
   // Flow state
-  const [loadPhase,    setLoadPhase]    = useState('idle')  // idle|fetching|params|signing|lit|decrypting|watermarking|ready|error
+  const [loadPhase,    setLoadPhase]    = useState('idle')  // idle|params|signing|opening|downloading|ready|error
   const [doneSteps,    setDoneSteps]    = useState([])
+  const [downloadPct,  setDownloadPct]  = useState(0)
   const [loadError,    setLoadError]    = useState(null)
   // Which door the Lit Action let this reader through: rental | uploader |
-  // librarian_review. Set from the Action's own verdict once the key arrives.
+  // librarian_review. From the server's answer (X-Granted-Via), the same verdict
+  // that chose the watermark stamped on every page.
   const [accessMode,   setAccessMode]   = useState('rental')
 
   // PDF state
@@ -78,13 +93,11 @@ export default function Reader() {
   const [scale,        setScale]        = useState(1.25)
   const [rendering,    setRendering]    = useState(false)
 
-  // Refs — in-memory only, wiped on unmount
   const canvasRef      = useRef(null)
   const containerRef   = useRef(null)
   const renderTaskRef  = useRef(null)
-  const pdfBytesRef    = useRef(null)
-  // pdf.js moves the watermarked bytes into its worker, so the plaintext lives
-  // there, not in pdfBytesRef. Destroying the loading task is what frees it.
+  // pdf.js moves the watermarked bytes into its worker, so the copy lives there.
+  // Destroying the loading task is what frees it.
   const loadingTaskRef = useRef(null)
 
   // ── Loading pipeline ──
@@ -101,7 +114,7 @@ export default function Reader() {
         throw new Error('Connect your wallet to open this book.')
       }
       const walletAddr = address
-      const today      = new Date().toISOString().slice(0, 10)
+      forgetLegacyBookKeys()
 
       // Fetch book title for UI
       getUpload(arweaveHash)
@@ -111,114 +124,38 @@ export default function Reader() {
           if (!cancelled && mock) setBookTitle(mock.title)
         })
 
-      // Step 1: Download the encrypted PDF. The backend reads it from raw Arweave
-      // nodes and proof-checks every chunk; no third-party gateway is involved.
-      setLoadPhase('fetching')
-      const encryptedBuffer = await getEncryptedBook(arweaveHash)
-      if (cancelled) return
-      setDoneSteps(s => [...s, 'fetching'])
-
-      // Keys for access that has since ended, on books not opened again.
-      forgetExpiredBookKeys()
-
-      // Step 2: Fetch decryption parameters from backend. Also the free access
-      // check that every re-open with a saved key relies on.
+      // Step 1: the free access check, and what the reader signs over: the
+      // sealed envelope and the server's session key.
       setLoadPhase('params')
-      let decryptParams
-      try {
-        decryptParams = await getDecryptParams(arweaveHash, walletAddr)
-      } catch (err) {
-        // No access any more (rental over, review window closed, …): a key this
-        // browser kept must not outlive it.
-        if (err?.status === 403 || err?.status === 409) await forgetBookKey(walletAddr, arweaveHash)
-        throw err
-      }
+      const clockAnchor = performance.now()
+      const decryptParams = await getDecryptParams(arweaveHash, walletAddr)
       if (cancelled) return
-      setDoneSteps(s => [...s, 'params'])
+      setDoneSteps(['params'])
 
-      // Step 3: the book key. Sign, then the Lit Action checks the chain and
-      // releases the key wrapped to a key pair this browser made for this read.
-      // The key is then kept, non-extractable, until the access ends, so opening
-      // the book again needs no signature and no Lit call (KEY-BINDING.md R3).
-      const unlockFresh = async () => {
-        const fresh = await unlockBookKey({
-          arweaveHash,
-          sealedKey: decryptParams.litEncryptedKeyId,
-          signer,
-          address: walletAddr,
-          onStage: (stage) => {
-            if (cancelled) return
-            if (stage === 'lit') setDoneSteps(s => [...s, 'signing'])
-            setLoadPhase(stage)
-          },
-        })
-        await saveBookKey(walletAddr, arweaveHash, {
-          ...fresh,
-          expiresAt: keyExpiry(fresh.grantedVia, decryptParams),
-        })
-        return fresh
-      }
-
-      const saved = await loadBookKey(walletAddr, arweaveHash)
-      if (cancelled) return
-      // Fresh: the TEE decided which door this reader came through, and its
-      // verdict is what gets stamped. Saved: the access check in step 2 just
-      // passed, so its answer is the current one.
-      let { cryptoKey, grantedVia } = saved
-        ? { cryptoKey: saved.cryptoKey, grantedVia: decryptParams.grantedVia }
-        : await unlockFresh()
-      if (cancelled) return
-      setAccessMode(grantedVia)
-      setDoneSteps(s => (saved ? [...s, 'signing', 'lit'] : [...s, 'lit']))
-
-      // Step 4: WebCrypto AES-256-GCM decryption in browser RAM
-      setLoadPhase('decrypting')
-      const decrypt = (key) => decryptPdfInBrowser(
-        encryptedBuffer,
-        key,
-        decryptParams.encryptionIv,
-        decryptParams.encryptionAuthTag
-      )
-      let decryptedPdfBytes
-      try {
-        decryptedPdfBytes = await decrypt(cryptoKey)
-      } catch (err) {
-        // A saved key that does not open the book is dropped and the book is
-        // unlocked afresh. A fresh key that fails is a real error.
-        if (!saved) throw err
-        await forgetBookKey(walletAddr, arweaveHash)
-        ;({ cryptoKey, grantedVia } = await unlockFresh())
-        if (cancelled) return
-        setAccessMode(grantedVia)
-        setLoadPhase('decrypting')
-        decryptedPdfBytes = await decrypt(cryptoKey)
-      }
-      if (cancelled) return
-      setDoneSteps(s => [...s, 'decrypting'])
-
-      // Step 5: Apply dynamic watermarks. A rental ends when Rent.sol says it
-      // does, as decrypt-params read it from the chain just now (any browser,
-      // any session). Other doors carry no rental, so no expiry.
-      const parsedExpiry = grantedVia === 'rental' ? Date.parse(decryptParams.expiry ?? '') : NaN
-      const expiryMs     = Number.isFinite(parsedExpiry) ? parsedExpiry : null
-      setRentalExpiry(expiryMs)
-      setLoadPhase('watermarking')
-      const watermarked = await addWatermarks(decryptedPdfBytes, {
-        walletAddress: walletAddr,
-        rentalDate: today,
-        expiryDate: expiryMs ? new Date(expiryMs).toISOString().slice(0, 10) : null,
-        grantedVia,
-        // The rental's BookRented transaction; null until the backend indexes it.
-        transactionHash: grantedVia === 'rental' ? decryptParams.rentalTxHash : null,
+      // Steps 2–4: sign; the server has Lit check the chain, decrypts the book
+      // and watermarks every page with this wallet; download that copy.
+      const { pdfBytes, grantedVia } = await openSignedBook({
+        arweaveHash,
+        sealedKey: decryptParams.litEncryptedKeyId,
+        sessionKeyHash: decryptParams.sessionKeyHash,
+        signer,
+        address: walletAddr,
+        onStage: (stage) => {
+          if (cancelled) return
+          if (stage === 'opening') setDoneSteps(s => [...s, 'signing'])
+          if (stage === 'downloading') setDoneSteps(s => [...s, 'opening'])
+          setLoadPhase(stage)
+        },
+        onProgress: (fraction) => { if (!cancelled) setDownloadPct(Math.round(fraction * 100)) },
       })
       if (cancelled) return
-      zeroMemory(decryptedPdfBytes) // zero unwatermarked buffer
-      pdfBytesRef.current = watermarked
-      setDoneSteps(s => [...s, 'watermarking'])
+      setAccessMode(grantedVia)
+      setDeadline(deadlineFor(grantedVia, decryptParams, clockAnchor))
+      setDoneSteps(s => [...s, 'downloading'])
 
-      // Step 6: Render in PDF.js. This transfers `watermarked` to the worker:
+      // Step 5: Render in PDF.js. This transfers `pdfBytes` to the worker:
       // from here its buffer is detached and empty on this side.
-      const task = pdfjsLib.getDocument({ data: watermarked })
+      const task = pdfjsLib.getDocument({ data: pdfBytes })
       loadingTaskRef.current = task
       const doc  = await task.promise
       if (cancelled) return
@@ -231,17 +168,13 @@ export default function Reader() {
     run().catch(err => {
       if (!cancelled) {
         setLoadPhase('error')
-        setLoadError(err.message || 'Failed to decrypt and load PDF.')
+        setLoadError(err.message || 'Failed to open the book.')
       }
     })
 
     return () => {
       cancelled = true
-      if (pdfBytesRef.current) {
-        zeroMemory(pdfBytesRef.current)
-        pdfBytesRef.current = null
-      }
-      // Frees the decrypted PDF held by the pdf.js worker, and the worker itself.
+      // Frees the book held by the pdf.js worker, and the worker itself.
       if (loadingTaskRef.current) {
         loadingTaskRef.current.destroy().catch(() => {})
         loadingTaskRef.current = null
@@ -292,31 +225,24 @@ export default function Reader() {
     return () => window.removeEventListener('keydown', handle)
   }, [totalPages])
 
-  // ── Clear on tab hide (security) ──
+  // ── Close the copy when access ends ──
+  // A rental at its expiry; a review copy when its window or challenge review
+  // closes (resolveChallenge() can end it sooner: the next open is refused). An
+  // uploader's copy has no deadline. Leaving the Reader frees the book (cleanup
+  // above). The check runs in this browser, so it keeps honest readers to the
+  // rental, not a determined one: see KEY-BINDING.md R10.
   useEffect(() => {
-    const onHide = () => {
-      if (document.hidden && pdfBytesRef.current) {
-        zeroMemory(pdfBytesRef.current)
-        pdfBytesRef.current = null
-      }
+    if (!deadline) return undefined
+    const leave = () => navigate(accessMode === 'librarian_review' ? BACK_PATHS.librarian_review : `/book/${arweaveHash}`)
+    if (remainingMs(deadline) === 0) {
+      leave()
+      return undefined
     }
-    document.addEventListener('visibilitychange', onHide)
-    return () => document.removeEventListener('visibilitychange', onHide)
-  }, [])
-
-  // ── Rental expiry redirect ──
-  // Only a rental has a clock (rentalExpiry is null otherwise). A review copy's
-  // limit is the challenge window, or for a challenged book 14 days from the
-  // challenge, which the Lit Action enforces on the next unlock — kicking the
-  // librarian out on a rental clock they never started would just be wrong. An
-  // uploader's access never ends.
-  useEffect(() => {
-    if (!rentalExpiry) return undefined
     const id = setInterval(() => {
-      if (Date.now() > rentalExpiry) navigate(`/book/${arweaveHash}`)
-    }, 15_000)
+      if (remainingMs(deadline) === 0) leave()
+    }, 5_000)
     return () => clearInterval(id)
-  }, [rentalExpiry, arweaveHash, navigate])
+  }, [deadline, accessMode, arweaveHash, navigate])
 
   const zoomIn  = useCallback(() => setScale(s => Math.min(+(s + 0.25).toFixed(2), 2.5)), [])
   const zoomOut = useCallback(() => setScale(s => Math.max(+(s - 0.25).toFixed(2), 0.5)), [])
@@ -343,7 +269,9 @@ export default function Reader() {
                   <span className="reader-load__step-icon">
                     {done ? '✓' : active ? <span className="reader-load__spin" /> : '○'}
                   </span>
-                  <span className="reader-load__step-label">{label}</span>
+                  <span className="reader-load__step-label">
+                    {label}{key === 'downloading' && active ? ` (${downloadPct}%)` : ''}
+                  </span>
                 </div>
               )
             })}
@@ -387,12 +315,14 @@ export default function Reader() {
           {accessMode === 'librarian_review' ? (
             <>
               <span className="reader__expiry-label">Librarian review copy</span>
-              <span className="reader__expiry-timer">every page is watermarked</span>
+              <span className="reader__expiry-timer">
+                {deadline ? <>closes in <Countdown deadline={deadline} /></> : 'every page is watermarked'}
+              </span>
             </>
-          ) : rentalExpiry ? (
+          ) : deadline ? (
             <>
               <span className="reader__expiry-label">Expires in</span>
-              <span className="reader__expiry-timer"><Countdown expiryMs={rentalExpiry} /></span>
+              <span className="reader__expiry-timer"><Countdown deadline={deadline} /></span>
             </>
           ) : accessMode === 'uploader' ? (
             <>

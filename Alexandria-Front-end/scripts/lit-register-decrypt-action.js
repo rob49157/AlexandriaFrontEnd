@@ -13,10 +13,11 @@
 // Action with the access checks removed. Edit the Action, and its CID changes,
 // and the new one must be permitted before any reader can decrypt again.
 //
-// A previously permitted CID is left alone. An older Action grants strictly less
-// than this one, so during a rollout an older frontend keeps working. Remove it
-// from the group once no old clients remain — and remove it immediately if an
-// edit ever leaves the older Action MORE permissive than the new one.
+// A previously permitted CID is left alone here. Remove it from the group once no
+// old clients remain — and remove it immediately if an edit ever leaves the older
+// Action MORE permissive than the new one. That is the case since R10: older
+// Actions wrap a book key to any key, the current one only to the server's
+// pinned key. `npm run lit:lockdown -- --keep <CID> --apply` removes them.
 //
 // The key is typed at a hidden prompt and held only in memory. Registering needs
 // the account key (or a usage key that can manage the decrypt group), and a key
@@ -190,8 +191,9 @@ async function main() {
     action_ipfs_cid: cid,
     name: 'alexandria-decrypt',
     description:
-      'Releases the AES key for an Alexandria book to an active renter, the uploader, ' +
-      'or a librarian reviewing it: inside its challenge window, or for 14 days after a challenge.',
+      "Releases an Alexandria book's AES key, wrapped to the Alexandria server's pinned key, " +
+      'for an active renter, the uploader, or a librarian reviewing it: inside its challenge ' +
+      'window, or for 14 days after a challenge.',
   });
 
   console.log(`\n4. Add action to group ${GROUP_ID}...`);

@@ -87,34 +87,73 @@ export async function getRenterRentals(address) {
 }
 
 /**
- * Fetch decryption payload (sealed envelope, IV, authTag)
+ * What the reader needs before signing to open a book, and the free access check.
  * @param {string} arweaveHash
  * @param {string} address
  * @returns {Promise<{ grantedVia: string, expiry: string|null, rentalTxHash: string|null,
- *   litEncryptedKeyId: string, litDataToEncryptHash: string, encryptionIv: string, encryptionAuthTag: string }>}
- *   rentalTxHash — the rental's BookRented transaction, for the watermark; null for
- *   the other doors, and until the backend has indexed the rental
+ *   reviewEndsAt: string|null, serverTime: string, litEncryptedKeyId: string, sessionKeyHash: string }>}
+ *   expiry          — rental only: when it ends (Rent.sol)
+ *   reviewEndsAt    — librarian review only: when the window or the challenge review closes
+ *   serverTime      — the server's clock, to count down from without trusting this computer's
+ *   litEncryptedKeyId — the sealed envelope; the signed message names its sha256
+ *   sessionKeyHash  — the server's session key: the signed message names it, so the
+ *                     Lit Action releases the book key to the server, never to this browser
+ *   rentalTxHash    — the rental's BookRented transaction (the server prints it in the watermark)
  */
 export async function getDecryptParams(arweaveHash, address) {
   return fetchJson(`/rental/decrypt-params/${encodeURIComponent(arweaveHash)}/${encodeURIComponent(address)}`);
 }
 
 /**
- * Relay a signed unlock request to the decryption Lit Action. The backend checks
- * the request, then forwards it to Lit with the only key that can run the
- * Action. The answer is the book's key wrapped to this browser's session key,
- * which the relay cannot open.
+ * Open a book with a signed request. The backend checks it, the decryption Lit
+ * Action checks the chain and releases the book key to the backend, and the
+ * backend answers with the PDF watermarked for this reader. No key reaches this
+ * browser. Each signed request works once.
  *
  * @param {string} arweaveHash
- * @param {{ code: string, authMessage: string, authSignature: string, sessionPublicKey: string }} body
- * @returns {Promise<{ wrappedKey: string, grantedVia: string }>}
+ * @param {{ code: string, authMessage: string, authSignature: string }} body
+ * @param {{ onProgress?: (fraction: number) => void }} [options]
+ *   onProgress — 0 once the server has the book ready, then up to 1 while it downloads
+ * @returns {Promise<{ pdfBytes: Uint8Array, grantedVia: string|null }>}
  */
-export async function unlockBook(arweaveHash, body) {
-  return fetchJson(`/rental/unlock/${encodeURIComponent(arweaveHash)}`, {
+export async function openBook(arweaveHash, body, { onProgress } = {}) {
+  const response = await fetch(`${API_URL}/rental/open/${encodeURIComponent(arweaveHash)}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/pdf, application/json' },
     body: JSON.stringify(body),
+    cache: 'no-store',
   });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    const error = new Error(data?.message || `Could not open the book (${response.status})`);
+    error.status = response.status;
+    error.data = data;
+    throw error;
+  }
+
+  const grantedVia = response.headers.get('X-Granted-Via');
+  const total = Number(response.headers.get('Content-Length')) || 0;
+  onProgress?.(0);
+  if (!response.body) return { pdfBytes: new Uint8Array(await response.arrayBuffer()), grantedVia };
+
+  // Read it in pieces to show progress: a scanned book can be 150 MB.
+  const reader = response.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    if (total) onProgress?.(Math.min(received / total, 1));
+  }
+  const pdfBytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    pdfBytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return { pdfBytes, grantedVia };
 }
 
 /**
@@ -167,27 +206,6 @@ export async function uploadPdf(formData) {
  */
 export async function getStorageProgress(arweaveHash) {
   return fetchJson(`/storage/${encodeURIComponent(arweaveHash)}`);
-}
-
-/**
- * Download a book's ciphertext. Served by the backend, which reads it from raw
- * Arweave nodes and proof-checks every chunk: raw nodes are plain HTTP, which this
- * HTTPS app cannot fetch directly, and no third-party gateway is used.
- * The bytes are useless without the key only the Lit Action releases.
- *
- * @param {string} arweaveHash
- * @returns {Promise<ArrayBuffer>}
- */
-export async function getEncryptedBook(arweaveHash) {
-  const response = await fetch(`${API_URL}/storage/${encodeURIComponent(arweaveHash)}/data`);
-  if (!response.ok) {
-    const data = await response.json().catch(() => null);
-    const error = new Error(data?.message || `Could not download the encrypted book (${response.status})`);
-    error.status = response.status;
-    error.data = data;
-    throw error;
-  }
-  return response.arrayBuffer();
 }
 
 /**
