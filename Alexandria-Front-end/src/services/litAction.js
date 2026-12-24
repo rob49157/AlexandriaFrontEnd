@@ -3,19 +3,23 @@
 // This script runs inside the Lit Protocol TEE (Trusted Execution Environment).
 // It proves who is asking, unseals the PKP-encrypted envelope, reads the
 // arweaveHash sealed inside it, checks on-chain permission, and releases the
-// book's AES key ONLY wrapped to a key held by the reader's browser.
+// book's AES key ONLY wrapped to the Alexandria server's session key, whose
+// hash is pinned below (SERVER_SESSION_KEY_HASHES). The server decrypts and
+// watermarks the book; no reader's browser ever receives the key
+// (AlexNode KEY-BINDING.md R10).
 //
-// The browser builds the request and the backend relays it to Lit with a key
-// that can run nothing but this Action (KEY-BINDING.md R4). Lit hashes this exact
-// source into an IPFS CID and refuses any CID its group does not permit. The
-// relay only ever sees the wrapped key, which it cannot open.
+// The browser builds and signs the request, and the backend sends it to Lit
+// with a key that can run nothing but this Action (KEY-BINDING.md R4). Lit
+// hashes this exact source into an IPFS CID and refuses any CID its group does
+// not permit. Because the session key is pinned, someone holding that Lit key
+// cannot have a book key wrapped to a key of their own.
 //
 // ─── Key Invariants ─────────────────────────────────────────────────────────
 // 1. Envelope unsealed for its hash: the authorization subject is read from the
 //    decrypted envelope, never from a parameter (KEY-BINDING.md, "The vulnerability").
 // 2. Identity from a signature: the reader's address is recovered from an EIP-4361
 //    message they signed, never taken from a parameter. The message binds this
-//    book's sealed key, this browser's session key, our domain, our chain, and a
+//    book's sealed key, the server's session key, our domain, our chain, and a
 //    window of at most 10 minutes measured on the chain's clock.
 // 3. Nothing is unsealed until the caller has proven who they are.
 // 4. The PKP is a constant here, so it is part of the reviewed CID.
@@ -24,7 +28,8 @@
 // 6. Fail closed: every unexpected state answers { error } and stops. A contract
 //    read that reverts (e.g. Rent paused) counts as "no".
 // 7. The key never leaves in the clear: it is RSA-OAEP-encrypted to the session
-//    public key named in the signed message.
+//    public key named in the signed message, and only if that key's sha256 is on
+//    the pinned list (the server's). Any other key is refused before unsealing.
 // 8. Uploader carve-out: archivists cannot rent their own books (Rent.sol reverts),
 //    so library.getUploader(hash) === reader is let through without a rental —
 //    but only if that reader also staked the book. Registration is automatic, so
@@ -75,9 +80,24 @@ export const MAX_CLOCK_SKEW_SECONDS = 60;
 export const UPLOAD_STATUS_PENDING = 0;
 export const UPLOAD_STATUS_CHALLENGED = 1;
 
-// String.raw keeps the regex backslashes intact in the shipped source.
-export const LIT_DECRYPT_ACTION_CODE = String.raw`
+// sha256 (hex) of the SPKI public key of every session key the Action may wrap a
+// book key to: the Alexandria server's (AlexNode .server-session-key.pem, made by
+// `node scripts/server-session-key.js --new`, which prints this hash). A new
+// server key means a new entry here, so a new CID. To rotate, list the new hash
+// next to the old one, register, switch the server, then drop the old one.
+export const SERVER_SESSION_KEY_HASHES = ['a94cb6172b2657725007d3cfa9043d00a644be70bbeea10683f5e48fa112983c'];
+
+/**
+ * The Action source for a given list of pinned session-key hashes. The shipped
+ * Action is LIT_DECRYPT_ACTION_CODE below; tests build the same source with a
+ * key of their own, because they cannot hold the server's private key.
+ * @param {string[]} sessionKeyHashes
+ */
+export function buildDecryptActionCode(sessionKeyHashes) {
+  // String.raw keeps the regex backslashes intact in the shipped source.
+  return String.raw`
 const PKP_ID = '${LIT_PKP_ID}';
+const ALLOWED_SESSION_KEYS = ${JSON.stringify(sessionKeyHashes)};
 const CHAIN_ID = ${BASE_SEPOLIA_CHAIN_ID};
 const RPC_URLS = ${JSON.stringify(BASE_SEPOLIA_RPC_URLS)};
 const ALLOWED_DOMAINS = ${JSON.stringify(UNLOCK_ALLOWED_DOMAINS)};
@@ -279,6 +299,12 @@ async function main({ ciphertext, authMessage, authSignature, sessionPublicKey }
     respond({ error: 'auth_session_key' });
     return;
   }
+  // Only the server's pinned key: a reader's own client, or anyone else who can
+  // run this Action, cannot name a key it can read.
+  if (ALLOWED_SESSION_KEYS.indexOf(msg.sessionKeyHash) === -1) {
+    respond({ error: 'session_key_not_allowed' });
+    return;
+  }
 
   // 4. Who is asking — the only identity this Action knows
   if (!/^0x[0-9a-fA-F]{130}$/.test(authSignature)) {
@@ -405,3 +431,7 @@ async function main({ ciphertext, authMessage, authSignature, sessionPublicKey }
   respond({ wrappedKey: ethers.utils.base64.encode(new Uint8Array(wrapped)), grantedVia });
 }
 `.trim();
+}
+
+// The shipped Action: what the backend sends to Lit, and what the CID is of.
+export const LIT_DECRYPT_ACTION_CODE = buildDecryptActionCode(SERVER_SESSION_KEY_HASHES);

@@ -1,29 +1,32 @@
-// Unlock a book's AES key through the decryption Lit Action.
+// Open a book through the decryption Lit Action, with the reader's signature.
 //
 // The reader proves who they are by signing an EIP-4361 message
-// (unlockMessage.js); the backend relays the request to Lit (POST
-// /api/rental/unlock/:arweaveHash); the Action checks the chain inside the TEE and answers
-// with the key wrapped to an RSA key pair this browser created for this read.
+// (unlockMessage.js). The message names the SERVER's session key (decrypt-params
+// sessionKeyHash), so the Action, after checking the chain inside its TEE,
+// releases the book key to the server and never to this browser. The server
+// decrypts the book, watermarks every page with this wallet, and answers with
+// the PDF (POST /api/rental/open/:arweaveHash, AlexNode KEY-BINDING.md R10).
 //
-// The private half of that pair is generated non-extractable, and the key is
-// unwrapped straight into a non-extractable AES-GCM CryptoKey. So the book's key
-// never exists as readable bytes here, in the network response, at the relay,
-// or in Lit's logs — and a captured signature is useless to anyone else, because
-// the Action only ever wraps to the session key named inside it.
+// Why not to this browser any more: a reader's own client could name a key it
+// can read, and the Action cannot tell (PAGE-RENDERING-PLAN.md check C3). One
+// extracted key opens the public Arweave file for anyone, forever.
 //
-// No Lit credentials live in this bundle: the relay holds the only key that can
+// A signed message opens the book once: the server refuses a copy of it, so a
+// captured request cannot download this reader's copy again.
+//
+// No Lit credentials live in this bundle: the server holds the only key that can
 // run the Action (KEY-BINDING.md, R4).
 
 import { getAddress } from 'ethers';
 
 import { LIT_DECRYPT_ACTION_CODE } from './litAction';
 import { buildUnlockMessage, randomNonce, sha256Hex, toIsoSeconds, UNLOCK_WINDOW_SECONDS } from './unlockMessage';
-import { unlockBook } from './api';
+import { openBook } from './api';
 import { isUserRejection } from '../utils/walletErrors';
 
 const GRANTS = new Set(['rental', 'uploader', 'librarian_review']);
 
-// The Action's and the relay's error codes, in words a reader can act on.
+// The Action's and the server's error codes, in words a reader can act on.
 const ERROR_TEXT = {
   access_denied:
     'Access denied: Base Sepolia shows no active rental, archivist ownership, ' +
@@ -34,61 +37,54 @@ const ERROR_TEXT = {
   auth_not_yet_valid: "Your computer's clock is ahead of the chain. Correct the clock and try again.",
   auth_domain: 'This site is not allowed to unlock books. Open Alexandria from its official address.',
   auth_wallet_mismatch: 'The signature does not match the connected wallet. Reconnect and try again.',
+  auth_session_key: 'The server changed its key while you were signing. Open the book again.',
+  auth_stale: 'The server restarted while you were signing. Open the book again.',
+  session_key_not_allowed: "The server's key is not the one the decryption Action trusts. The operator must register the current Action.",
   bad_signature: 'The wallet signature could not be verified. Smart-contract wallets are not supported yet.',
+  nonce_used: 'That signature was already used. Open the book again to sign a new one.',
   clock_unavailable: 'The chain could not be reached to check the time. Try again in a minute.',
   rpc_disagree: 'The two Base Sepolia providers gave different answers, so access was refused. Try again shortly.',
-  rate_limited: 'Too many unlock attempts. Wait a few minutes and try again.',
+  rate_limited: 'Too many attempts to open books. Wait a few minutes and try again.',
+  server_busy: 'Too many books are being opened right now. Try again in a moment.',
   not_registered: 'This book is not registered on-chain yet. It can be opened once storage and registration finish.',
+  not_stored: 'This book is not stored on Arweave, so it cannot be opened.',
   stake_required: 'Stake this book to open it. Archivists can read their own uploads once they have staked them.',
-  unlock_budget_low: 'Book unlocking is paused while the service tops up its credit. Try again later.',
-  unlock_not_configured: 'Book unlocking is not set up on this server yet.',
+  arweave_unavailable: 'The book could not be read from Arweave right now. Try again shortly.',
+  decrypt_failed: 'The book could not be decrypted. Please report this book.',
+  watermark_failed: 'This book could not be prepared for reading. Please report this book.',
+  unlock_budget_low: 'Opening books is paused while the service tops up its credit. Try again later.',
+  unlock_not_configured: 'Opening books is not set up on this server yet.',
   action_not_permitted: 'This app version is out of date with the server. Reload the page.',
 };
 
 function readableError(code, fallback) {
-  return ERROR_TEXT[code] || (code ? `Unlock refused: ${code}` : fallback || 'Unlock failed.');
-}
-
-function bytesToBase64(bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return window.btoa(binary);
-}
-
-function base64ToBytes(base64) {
-  const binary = window.atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+  return ERROR_TEXT[code] || (code ? `Could not open the book: ${code}` : fallback || 'Could not open the book.');
 }
 
 /**
- * Ask the decryption Lit Action for one book's key.
+ * Sign for one book and receive this reader's watermarked copy.
  *
  * @param {object} p
- * @param {string} p.arweaveHash  the book
- * @param {string} p.sealedKey    litEncryptedKeyId from decrypt-params
+ * @param {string} p.arweaveHash     the book
+ * @param {string} p.sealedKey       litEncryptedKeyId from decrypt-params
+ * @param {string} p.sessionKeyHash  the server's session key hash, from decrypt-params
  * @param {import('ethers').Signer} p.signer   the connected wallet
- * @param {string} p.address      the connected wallet's address
- * @param {(stage: 'signing'|'lit') => void} [p.onStage]  progress for the UI
- * @returns {Promise<{ cryptoKey: CryptoKey, grantedVia: 'rental'|'uploader'|'librarian_review' }>}
- *   cryptoKey  — non-extractable AES-GCM key, usable only to decrypt
- *   grantedVia — decides the watermark stamped on every page. A review copy has
- *                to be identifiable as one if it ever leaves the librarian's screen.
+ * @param {string} p.address         the connected wallet's address
+ * @param {(stage: 'signing'|'opening'|'downloading') => void} [p.onStage]  progress for the UI
+ * @param {(fraction: number) => void} [p.onProgress]  download progress, 0 to 1
+ * @returns {Promise<{ pdfBytes: Uint8Array, grantedVia: 'rental'|'uploader'|'librarian_review' }>}
+ *   grantedVia — the door the Action opened, which decided the watermark the
+ *                server stamped (a review copy says so on every page)
  */
-export async function unlockBookKey({ arweaveHash, sealedKey, signer, address, onStage = () => {} }) {
+export async function openSignedBook({ arweaveHash, sealedKey, sessionKeyHash, signer, address, onStage = () => {}, onProgress }) {
   if (!sealedKey) throw new Error('Missing sealed key.');
+  if (typeof sessionKeyHash !== 'string' || !/^[0-9a-f]{64}$/.test(sessionKeyHash)) {
+    throw new Error('The server did not say which key to sign for. Reload the page.');
+  }
   if (!signer || !address) throw new Error('Connect your wallet to open this book.');
 
-  // 1. A key pair for this read only. Its private half can never be exported.
-  const session = await window.crypto.subtle.generateKey(
-    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
-    false,
-    ['wrapKey', 'unwrapKey']
-  );
-  const spki = new Uint8Array(await window.crypto.subtle.exportKey('spki', session.publicKey));
-
-  // 2. The message: this wallet, this book, this browser, the next few minutes.
+  // 1. The message: this wallet, this book, the server's key, the next few
+  //    minutes, and a fresh nonce: the server accepts each message once.
   const issued = Math.floor(Date.now() / 1000);
   const authMessage = buildUnlockMessage({
     domain: window.location.host,
@@ -98,10 +94,10 @@ export async function unlockBookKey({ arweaveHash, sealedKey, signer, address, o
     issuedAt: toIsoSeconds(issued),
     expirationTime: toIsoSeconds(issued + UNLOCK_WINDOW_SECONDS),
     sealedKeyHash: await sha256Hex(new TextEncoder().encode(sealedKey)),
-    sessionKeyHash: await sha256Hex(spki),
+    sessionKeyHash,
   });
 
-  // 3. The reader signs it.
+  // 2. The reader signs it.
   onStage('signing');
   let authSignature;
   try {
@@ -111,39 +107,30 @@ export async function unlockBookKey({ arweaveHash, sealedKey, signer, address, o
     throw new Error(`Your wallet could not sign: ${err?.shortMessage || err?.message || 'unknown error'}`);
   }
 
-  // 4. The relay forwards it to the Action.
-  onStage('lit');
+  // 3. The server has Lit check the chain, then decrypts and watermarks the book.
+  onStage('opening');
   let result;
+  let downloading = false;
   try {
-    result = await unlockBook(arweaveHash, {
-      code: LIT_DECRYPT_ACTION_CODE,
-      authMessage,
-      authSignature,
-      sessionPublicKey: bytesToBase64(spki),
-    });
+    result = await openBook(
+      arweaveHash,
+      { code: LIT_DECRYPT_ACTION_CODE, authMessage, authSignature },
+      {
+        onProgress: (fraction) => {
+          if (!downloading) {
+            downloading = true;
+            onStage('downloading');
+          }
+          onProgress?.(fraction);
+        },
+      }
+    );
   } catch (err) {
     throw new Error(readableError(err?.data?.error, err?.message));
   }
 
-  if (typeof result?.wrappedKey !== 'string' || !GRANTS.has(result.grantedVia)) {
-    throw new Error('The unlock service returned an incomplete answer.');
+  if (!result?.pdfBytes?.length || !GRANTS.has(result.grantedVia)) {
+    throw new Error('The server returned an incomplete answer.');
   }
-
-  // 5. Unwrap straight into a key that can decrypt and do nothing else.
-  let cryptoKey;
-  try {
-    cryptoKey = await window.crypto.subtle.unwrapKey(
-      'raw',
-      base64ToBytes(result.wrappedKey),
-      session.privateKey,
-      { name: 'RSA-OAEP' },
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['decrypt']
-    );
-  } catch {
-    throw new Error('The key returned for this book could not be opened by this browser.');
-  }
-
-  return { cryptoKey, grantedVia: result.grantedVia };
+  return { pdfBytes: result.pdfBytes, grantedVia: result.grantedVia };
 }

@@ -6,10 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This repository contains the **React frontend** for Alexandria, a decentralized, censorship-resistant Web3 library designed to preserve human knowledge permanently on Arweave.
 
-The frontend is the user-facing layer — it handles wallet interactions, communicates with the backend API for uploads/search, and calls smart contracts directly for all on-chain transactions (staking, registration, rentals, payments). It also handles in-browser PDF decryption and display for rented books.
+The frontend is the user-facing layer — it handles wallet interactions, communicates with the backend API for uploads/search, and calls smart contracts directly for all on-chain transactions (staking, registration, rentals, payments). It also displays rented books: the reader signs, and the backend sends back that reader's watermarked copy (the browser never decrypts and never holds a book key).
 
 ### Alexandria System Architecture (Full Stack)
-- **Frontend (THIS REPO):** React + Vite (wallet connection, upload UI, search, rental, in-browser PDF decryption via WebCrypto)
+- **Frontend (THIS REPO):** React + Vite (wallet connection, upload UI, search, rental, signed book opening, PDF display)
 - **Backend Gateway:** Node.js + Express (upload orchestration, validation, encryption, Arweave storage via Irys, PostgreSQL/Prisma indexing) — `AlexNode` repo
 - **AI Validation:** Python + FastAPI (OCR/text extraction, content quality analysis, NLP-based checks) — separate service
 - **Blockchain:** Base Sepolia (84532) / Solidity (handles $ALEX token, archivist staking, time-bound rental permissions) — `AlexandriaSmartContract` repo
@@ -21,7 +21,7 @@ This app handles:
 - **Upload UI:** PDF file selection + metadata form, sends to backend, then handles on-chain staking
 - **Search & Browse:** Query the backend API, display paginated results with category filtering
 - **Rental Flow:** Call smart contracts directly to rent books with $ALEX
-- **PDF Decryption & Display:** Fetch encrypted PDFs from Arweave/Irys, retrieve symmetric key from Lit Protocol TEE, decrypt in-browser memory via WebCrypto, watermark, and display
+- **Opening & Display:** The reader signs an EIP-4361 message; the backend has the Lit Action check access, decrypts and watermarks the book, and sends the PDF; the Reader displays it and closes it when access ends
 - **Reader Dashboard:** Books rented now (time left, Read →) and rental history
 - **Archivist Dashboard:** View own uploads, stake status, countdown to release, publish, set/change the daily rental price, rental revenue
 - **Librarian Dashboard:** Review flagged uploads, challenge suspicious content on-chain, claim rewards
@@ -29,6 +29,8 @@ This app handles:
 ### What the Frontend Does NOT Do
 - **Validate PDFs** — backend handles all 5 validation layers
 - **Encrypt PDFs** — backend generates symmetric keys and encrypts before Arweave upload
+- **Decrypt or watermark books** — since 2026-11-29 the backend does both (AlexNode
+  KEY-BINDING.md R10): no book key ever reaches the browser
 - **Upload to Arweave** — backend uploads encrypted PDFs via Irys
 - **Register uploads on-chain** — backend registrar wallet registers uploads to AlexandriaLibrary
 - **Store data** — backend manages PostgreSQL, frontend only reads via API
@@ -89,39 +91,46 @@ This app handles:
    listener catches up). Informational: opening a book re-checks access
 ```
 
-### PDF Decryption & Display Flow (Reader — after rental)
+### Opening a Book (Reader — after rental)
+Since 2026-11-29 the BACKEND decrypts and watermarks (AlexNode KEY-BINDING.md R10).
+The browser never receives a book's key `k`: before, a reader's own client could
+name a key it could read and get `k`, which opens the public Arweave file for
+anyone, forever (PAGE-RENDERING-PLAN.md check C3). V2 moves the backend's part
+into an attested enclave.
 ```
-1. Frontend downloads the ciphertext through the backend: GET /api/storage/{arweaveHash}/data
-   (raw Arweave nodes are plain HTTP; the backend proof-checks every chunk)
-2. Frontend requests decryption parameters from backend: GET /api/rental/decrypt-params/{arweaveHash}/{readerAddress}
-   → also the free access check: a 403/409 deletes any key this browser kept for the book
-3. If this browser kept the key for this wallet and book (src/services/keyStore.js,
-   IndexedDB, non-extractable CryptoKey, until the access ends), use it: no
-   signature, no Lit call. Otherwise unlock it (src/services/lit.js → unlockBookKey)
-   and keep it:
-   → creates a non-extractable RSA-OAEP key pair for this read (the "session key")
-   → the reader signs an EIP-4361 message (src/services/unlockMessage.js) naming
-     their wallet, sha256(sealed key), sha256(session public key), localhost:5173,
-     chain 84532, and a 5-minute window
-   → POST /api/rental/unlock/{arweaveHash} — the backend checks it and relays it to Lit
-   → Decryption Lit Action (src/services/litAction.js) recovers the wallet from the
-     signature, unseals the envelope, gates on the sealed arweaveHash (rental /
-     uploader who STAKED the book / librarian review, two RPC providers must agree), and returns k
-     WRAPPED to the session public key — never in the clear
-   → browser unwrapKey()s it straight into a non-extractable AES-GCM CryptoKey
-4. Frontend decrypts PDF in browser memory using WebCrypto subtle.decrypt (AES-256-GCM)
-5. Frontend watermarks every page (wallet address, date opened, expiry date, and the
-   rental's transaction hash once indexed: decrypt-params `rentalTxHash`). The
-   expiry, and the Reader's countdown and expiry redirect, come from decrypt-params
-   `expiry` (Rent.sol's stored value, read on every open, so right in any browser);
-   only the rental door has one: uploader access never ends ("ARCHIVIST COPY"),
-   and a review copy's limit is enforced by the Lit Action
-6. Frontend displays watermarked PDF in viewer
-7. Frontend clears decrypted content from memory on component unmount, tab close, or rental expiry
-   → pdfjsLib.getDocument({ data }) TRANSFERS the bytes to the pdf.js worker (the
-     page's copy is detached, byteLength 0), so unmount destroys the loading task;
-     zeroMemory() skips detached buffers (fill() on one throws, which blanked the app)
-   → Decrypted PDF is NEVER saved to localStorage, IndexedDB, or disk
+1. GET /api/rental/decrypt-params/{arweaveHash}/{readerAddress}: the free access
+   check, plus what the reader signs over: the sealed envelope (litEncryptedKeyId)
+   and the SERVER's session key hash (sessionKeyHash). Also expiry (rental),
+   reviewEndsAt (librarian review), serverTime.
+2. The reader signs an EIP-4361 message (src/services/unlockMessage.js, built in
+   src/services/lit.js → openSignedBook) naming their wallet, sha256(sealed key),
+   the server's session key hash, localhost:5173, chain 84532, a fresh nonce and
+   a 5-minute window. No gas.
+3. POST /api/rental/open/{arweaveHash} { code, authMessage, authSignature }
+   → the backend checks it (a message naming any key but the server's is refused;
+     each signed message opens the book ONCE, so a copied request is refused)
+   → Decryption Lit Action (src/services/litAction.js) refuses any session key
+     not pinned in SERVER_SESSION_KEY_HASHES (the server's), recovers the
+     wallet, unseals the envelope, gates on the sealed arweaveHash (rental /
+     uploader who STAKED the book / librarian review, two RPC providers must
+     agree), and returns k wrapped to the SERVER's key
+   → the backend decrypts, watermarks every page with the signing wallet (footer
+     below), and answers application/pdf, Cache-Control: no-store, X-Granted-Via
+4. The Reader downloads it (progress shown), hands it to pdf.js, and shows the door
+   (X-Granted-Via): "Expires in" countdown, "Your upload", or "Librarian review
+   copy, closes in …"
+5. The copy closes when access ends: a rental at `expiry`, a review copy at
+   `reviewEndsAt` (src/utils/readerDeadline.js, `npm run test:deadline`). Counted
+   with two clocks, whichever ends first: this computer's,
+   and performance.now() counted from `serverTime`, so setting the computer's clock
+   back does not keep a book open. A check in the browser: it keeps honest readers
+   to the rental, not a modified client.
+6. Re-opening (after leaving the Reader) signs again and costs one Lit call
+   (~1 cent): no key is kept anywhere between opens.
+7. Memory: pdfjsLib.getDocument({ data }) TRANSFERS the bytes to the pdf.js worker
+   (the page's copy is detached), so unmount destroys the loading task, which frees
+   the book. The PDF is NEVER saved to localStorage, IndexedDB, or disk. The Reader
+   deletes the `alexandria-keys` IndexedDB database an earlier version used.
 8. "← Back" goes to the dashboard tab for the door used: rental → Reader,
    uploader → Archivist, librarian_review → Librarian
 ```
@@ -176,7 +185,7 @@ axios                    — HTTP client for backend API calls
 
 # PDF
 pdfjs-dist               — PDF rendering in browser
-pdf-lib                  — PDF manipulation for watermarking
+(pdf-lib moved to AlexNode with the watermark, 2026-11-29)
 
 # UI (TBD — pick one)
 tailwindcss              — Utility-first CSS (or alternative)
@@ -257,15 +266,16 @@ Alexandria-Front-end/
 │   │   └── TransactionStatus.jsx   # Pending/confirmed transaction feedback
 │   │
 │   ├── services/
-│   │   ├── api.js                  # Backend API calls (upload, quota, search, storage, decrypt-params, unlock)
-│   │   ├── lit.js                  # unlockBookKey: session key, signed unlock, relay, unwrap
-│   │   ├── litAction.js            # The decryption Lit Action (security code; its CID is what Lit permits)
-│   │   ├── unlockMessage.js        # EIP-4361 messages the wallet signs: unlock and upload
-│   │   ├── keyStore.js             # Book keys kept in IndexedDB (non-extractable) until access ends
-│   │   └── decryption.js           # AES-256-GCM decryption in browser
+│   │   ├── api.js                  # Backend API calls (upload, quota, search, storage, decrypt-params, open)
+│   │   ├── lit.js                  # openSignedBook: sign over the server's key, POST /rental/open, get the PDF
+│   │   ├── litAction.js            # The decryption Lit Action (security code; its CID is what Lit permits;
+│   │   │                           #   SERVER_SESSION_KEY_HASHES pins the server's key)
+│   │   └── unlockMessage.js        # EIP-4361 messages the wallet signs: unlock and upload
+│   │   (keyStore.js, decryption.js and utils/watermark.js were removed 2026-11-29:
+│   │    the backend decrypts and watermarks; see "Opening a Book")
 │   │
 │   ├── utils/
-│   │   ├── watermark.js            # PDF watermarking (wallet address, dates, tx hash)
+│   │   ├── readerDeadline.js       # When the Reader closes a copy (two clocks; npm run test:deadline)
 │   │   ├── formatters.js           # Address truncation, date formatting, token amounts
 │   │   └── constants.js            # Allowed categories, rental durations, etc.
 │   │
@@ -289,10 +299,11 @@ VITE_STAKE_CONTRACT_ADDRESS=
 VITE_RENT_CONTRACT_ADDRESS=
 VITE_PAYMENT_CONTRACT_ADDRESS=
 
-# Lit Protocol — nothing in the bundle. Unlocks go through the backend relay,
-# and the PKP id is a constant in src/services/litAction.js. LIT_GROUP_ID is for
-# `npm run lit:register` only; that script asks for its Lit key at a hidden prompt
-# and refuses to run if LIT_API_KEY is set, so the key never lands in .env.
+# Lit Protocol — nothing in the bundle. Opening a book goes through the backend
+# (POST /api/rental/open), and the PKP id is a constant in src/services/litAction.js. LIT_GROUP_ID is for
+# `npm run lit:register` and `npm run lit:lockdown` only; both ask for the Lit
+# account key at a hidden prompt and refuse to run if LIT_API_KEY is set, so the
+# key never lands in .env.
 # .env is gitignored and untracked (KEY-BINDING.md F7): copy .env.example.
 
 # Arweave
@@ -333,40 +344,48 @@ rent.isRentalActive(arweaveHash, userAddress)   // Check active rental
 ### Contract ABIs
 ABIs are generated by `npx hardhat compile` in the `AlexandriaSmartContract` repo. Copy the relevant JSON ABI files into `src/config/contracts.js` after each contract deployment.
 
-## PDF Decryption & Security
+## Book Keys, the PDF, and Security
 
-### In-Browser Decryption Rules
-- Decrypted PDF exists **only in browser memory** (ArrayBuffer/Blob)
-- NEVER write the decrypted PDF to localStorage, sessionStorage, IndexedDB, or disk
-- The book's AES key may be kept in IndexedDB ONLY as a non-extractable CryptoKey,
-  per wallet + book, until the access ends (src/services/keyStore.js) — never as
-  bytes, never in localStorage. Non-extractable binds scripts, not the disk: the
-  browser writes the bytes into its profile (see AlexNode/KEY-BINDING.md, R3)
-- Clear decrypted content from memory on page close, tab switch, or rental expiry
-- Use `URL.revokeObjectURL()` to clean up blob URLs after display
+### Rules
+- **No book key ever reaches the browser.** The signed message names the server's
+  session key (decrypt-params `sessionKeyHash`), and the Action wraps only to a key
+  pinned in `SERVER_SESSION_KEY_HASHES`. Never build a feature that names a browser
+  key, adds a browser key to that list, or otherwise hands `k` to the page. That was
+  the hole R10 closed.
+- Do not edit `src/services/litAction.js` without the full re-registration steps
+  below: any edit, even a comment, changes its CID. A new server key (AlexNode
+  `scripts/server-session-key.js`) means a new entry in `SERVER_SESSION_KEY_HASHES`,
+  so a new CID too. Tests run the same source with their own key pinned
+  (`buildDecryptActionCode`); test 68 checks that list is the only difference.
+- Register, switch and clean up in the order of `V1-CUTOVER-PLAN.md`:
+  `npm run lit:register -- --register`, set the CID in AlexNode, open a book, then
+  `npm run lit:lockdown -- --keep <CID> --apply` (older CIDs wrap to any key).
+- The watermarked PDF exists **only in browser memory** (in the pdf.js worker)
+- NEVER write the PDF to localStorage, sessionStorage, IndexedDB, or disk
+- Free it on leaving the Reader (destroy the pdf.js loading task); the Reader leaves
+  when the rental or review ends
 
-### Watermarking (Every Page)
-```javascript
-// src/utils/watermark.js addWatermarks(), called by Reader.jsx before display:
-{
-  walletAddress: "0x1234...5678",       // Renter's wallet (traceable)
-  rentalDate: "2026-02-24",            // The day this copy was opened (printed as "Rental:")
-  expiryDate: "2026-03-03",            // When rental expires (Rent.sol, via decrypt-params)
-  transactionHash: "0xabcd..."         // The rental's BookRented tx: decrypt-params rentalTxHash
-}
-// Format: "Licensed to: 0x1234...5678 | Rental: 2026-02-24 | Expires: 2026-03-03 | Rental tx: 0xabcd…"
+### Watermarking (Every Page) — on the server
+The backend stamps every page before sending it (AlexNode
+`services/watermark.service.js`, moved there from `src/utils/watermark.js`; tests in
+AlexNode `npm run test:watermark`). The browser never sees the book unmarked.
 ```
-- The tx hash is printed in full, so it can be looked up on Basescan. The backend
-  finds it in its BookRented index, matched on the expiry Rent.sol holds now, so it
-  is this rental's, never an earlier one. It is null, and the field left out, until
-  the listener has indexed the rental (3 confirmations plus up to one 12 s poll), or
-  if the lookup fails. Reading never waits for it. Uploader and review copies have none.
+Rental:   "Licensed to: 0x1234…5678 | Rental: 2026-02-24 | Expires: 2026-03-03 | Rental tx: 0xabcd…"
+Uploader: "ARCHIVIST COPY | Uploader: 0x… | Opened: 2026-02-24"
+Review:   "LIBRARIAN REVIEW COPY — not for distribution | Librarian: 0x… | Opened: …"
+```
+- "Rental:" is the day this copy was opened. The tx hash is printed in full, so it
+  can be looked up on Basescan; it is this rental's, never an earlier one, and left
+  out until the backend has indexed the rental. Uploader and review copies have none.
 - The footer wraps at " | " to stay on the page: one line on Letter or A4, two on a
-  5.5 in book page. Only a page too narrow for a single field shrinks the text.
-  `npm run test:watermark`
+  5.5 in book page.
+- Still text added to the page: a determined reader can save the PDF
+  (`pdfDoc.getData()`) and strip it. Burning it into page images is page rendering
+  (PAGE-RENDERING-PLAN.md, V2).
 
 ### Why Watermarking Matters
-- One symmetric key per book — if the key leaks, watermarking traces the leak to a specific wallet
+- One symmetric key per book, now kept off every reader's device: a leak is a copy,
+  and the copy names the wallet that opened it
 - Social/legal consequences for leakers
 - Economic disincentive (lose stake, get blacklisted)
 
@@ -396,8 +415,8 @@ formData.append('walletAddress', address);
 
 - **AlexNode (Backend):** Frontend calls the backend REST API for uploads (`POST /api/upload`) and search (`GET /api/search`). Backend returns `{ arweaveHash, litEncryptedKeyId }` after processing uploads. Frontend does NOT call the backend for rentals or payments.
 - **AlexandriaSmartContract:** Frontend needs contract ABIs and deployed addresses. ABIs come from `npx hardhat compile` in that repo. Frontend calls contracts directly with the user's wallet for all on-chain transactions.
-- **Arweave:** Frontend fetches encrypted PDFs directly from `https://arweave.net/{arweaveHash}`. No backend involvement.
-- **Lit Protocol:** The decryption Lit Action lives here (`src/services/litAction.js`), but requests reach Lit through the backend relay (`POST /api/rental/unlock/:arweaveHash`), which holds the only key that can run it and rate-limits it. The Action checks the chain itself and answers with the key wrapped to the reader's session key, so the relay never sees a usable key. Every edit to the Action changes its CID: run `npm run test:lit-action`, re-pass the checklist in `AlexNode/KEY-BINDING.md`, `npm run lit:register`, then set `LIT_DECRYPT_ACTION_CID` in the backend.
+- **Arweave:** The frontend does not download books any more: the backend reads the ciphertext from Arweave nodes (proof-checked, cached) and sends the reader a watermarked PDF.
+- **Lit Protocol:** The decryption Lit Action lives here (`src/services/litAction.js`), but requests reach Lit through the backend (`POST /api/rental/open/:arweaveHash`), which holds the only key that can run it and rate-limits it. The Action checks the chain itself and answers with the key wrapped to the server's session key, the only key it pins; the server decrypts and watermarks. ⚠️ So the server sees each book's key while opening it: the V1 trade-off (AlexNode KEY-BINDING.md R10), moved into an attested enclave in V2. Every edit to the Action changes its CID: run `npm run test:lit-action`, re-pass the checklist in `AlexNode/KEY-BINDING.md`, `npm run lit:register`, then set `LIT_DECRYPT_ACTION_CID` in the backend.
 
 ## V2: No Single Party Can Take a Book Down
 
@@ -420,7 +439,7 @@ BookDetail.jsx and on the Archivist dashboard).
 | `Rent.blacklistAddress(renter)` (Rent.sol:95) | Rent owner | The wallet loses even rentals it already paid for: `isRentalActive` checks the blacklist (Rent.sol:58). Meant for leakers |
 | `library.blacklistUploader(addr)` (library.sol:57) | Library owner or authorized caller (backend wallet) | The wallet can never register an upload again |
 | `Rent.pause()` | Rent owner | `isRentalActive` is `whenNotPaused`, so it reverts and the Lit Action refuses every renter (litAction.js:141): nobody reads while paused |
-| AlexNode | Whoever runs the server | Search can leave a book out; the unlock relay holds the only key that runs the decryption Action, so it can refuse any unlock |
+| AlexNode | Whoever runs the server | Search can leave a book out; the open route holds the only key that runs the decryption Action, so it can refuse any open. Since 2026-11-29 it also decrypts every book it opens, so it can read any book (KEY-BINDING.md R10) |
 
 ### V2 changes
 1. Remove `delistBook`, the `delisted` mapping and `BookDelisted`. Then drop the
@@ -433,7 +452,7 @@ BookDetail.jsx and on the Archivist dashboard).
    who may use them (multisig or DAO), evidence on record, an appeal, and whether a
    blacklisted renter keeps what they already paid for.
 5. Admin keys to a multisig or DAO (already planned: AlexandriaContract/CLAUDE.md, "Access").
-6. Off-chain: the AlexNode search index and unlock relay are single points of
+6. Off-chain: the AlexNode search index and open route are single points of
    control. Plan how readers find and unlock a book if that server refuses or disappears.
 
 Open question for the design: with no takedown in the protocol, a book found to be
